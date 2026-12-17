@@ -36,6 +36,11 @@ class ForwardTimingCoordinator:
             raise error
         return duration
 
+    def share_step(self, duration, is_prefill, error):
+        if error is not None:
+            raise error
+        return duration, is_prefill
+
 
 class AttentionDPTimingCoordinator(ForwardTimingCoordinator):
     def __init__(self, parallel):
@@ -94,6 +99,17 @@ class AttentionDPTimingCoordinator(ForwardTimingCoordinator):
                 f"Attention-DP latency prediction failed: {message}"
             ) from error
         return duration
+
+    def share_step(self, duration, is_prefill, error):
+        message = f"{type(error).__name__}: {error}" if error is not None else None
+        duration, is_prefill, message = self.tp_group.broadcast_object(
+            (duration, is_prefill, message), src=self.root_tp_rank
+        )
+        if message is not None:
+            raise ValueError(
+                f"Attention-DP latency prediction failed: {message}"
+            ) from error
+        return duration, is_prefill
 
     def shared_compute_start(self, local_start: float) -> float:
         # BLOCKING deadlines use Unix time. Hosts are assumed to be NTP-synchronized.

@@ -135,6 +135,8 @@ class ScheduleBatch:
 
 
 class InferTimePredictor(ABC):
+    idle_prefill_cpu_cap_s: Optional[float] = None
+
     def __init__(
         self,
         model: ModelInfo,
@@ -149,6 +151,7 @@ class InferTimePredictor(ABC):
         self.model: ModelInfo = model
         self.hw: AcceleratorInfo = hw
         self.config: SchedulerConfig = config
+        self.idle_prefill_cpu_cap_s: Optional[float] = None
         if pp_comm_ms is not None:
             pp_comm_ms_f = float(pp_comm_ms)
             if not math.isfinite(pp_comm_ms_f) or pp_comm_ms_f < 0:

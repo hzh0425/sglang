@@ -131,12 +131,19 @@ def _load_ml_bundle(database_path: str):
             raise TypeError(
                 "MLTimePredictor model must expose a callable predict() method"
             )
+    raw_idle_cap = bundle.get("idle_prefill_cpu_cap_s")
+    idle_cap: Optional[float] = None
+    if raw_idle_cap is not None:
+        cap_val = float(raw_idle_cap)
+        if np.isfinite(cap_val) and cap_val > 0.0:
+            idle_cap = cap_val
     return (
         (prefill_model, decode_model),
         saved_features,
         uses_step_features,
         saved_features.index("is_decode"),
         resolved,
+        idle_cap,
     )
 
 
@@ -188,6 +195,8 @@ class MLTimePredictor(InferTimePredictor):
             for stage_idx, stage_path in enumerate(stage_database_paths):
                 loaded = _load_ml_bundle(stage_path)
                 self._stage_bundles.append(loaded[:4])
+                if stage_idx == 0:
+                    self.idle_prefill_cpu_cap_s = loaded[5]
                 logger.info(
                     "MLTimePredictor stage %d loaded from %s (prefill=%s, decode=%s, "
                     "n_features=%d, prefill_scale=%.4f, decode_scale=%.4f)",
@@ -207,15 +216,17 @@ class MLTimePredictor(InferTimePredictor):
                 )
             loaded = _load_ml_bundle(database_path)
             self._bundle = loaded[:4]
+            self.idle_prefill_cpu_cap_s = loaded[5]
             logger.info(
                 "MLTimePredictor loaded from %s (prefill=%s, decode=%s, n_features=%d, "
-                "prefill_scale=%.4f, decode_scale=%.4f)",
+                "prefill_scale=%.4f, decode_scale=%.4f, idle_prefill_cpu_cap_s=%s)",
                 loaded[4],
                 type(loaded[0][0]).__name__,
                 type(loaded[0][1]).__name__,
                 len(loaded[1]),
                 self._prefill_scale,
                 self._decode_scale,
+                self.idle_prefill_cpu_cap_s,
             )
 
     def _predict_bundle_features(

@@ -132,6 +132,8 @@ def _make_hooked_runner(
     runner.simulation_coordinator = ForwardTimingCoordinator()
     runner.simulation_ready_at = 0.0
     runner.simulation_mode = mode
+    runner.simulation_pace_eager_prefill = mode == SimulationMode.BLOCKING
+    runner.simulation_idle_prefill_cpu_cap_s = 0.0
     runner.simulation_ignore_cpu_overhead = False
     runner.simulation_pp_rank = pp_rank
     runner.simulation_num_proposed_drafts = 0
@@ -878,3 +880,183 @@ def test_pp2_serving_offline_records_stage_latencies_and_correct_drafts(tmp_path
     assert starts + collections.Counter(
         req["input_length"] + req["output_length"] - 1 for req in requests
     ) == ends + collections.Counter(req["input_length"] for req in requests)
+
+
+def test_blocking_eager_prefill_paces_inside_forward(monkeypatch):
+    import time
+
+    import torch
+    from sglang_simulator.simulation.sglang.forward_timing import (
+        AttentionDPTimingCoordinator,
+        ForwardTimingCoordinator,
+    )
+    from sglang_simulator.simulation.sglang.model_runner import C_ModelRunnerHook
+    from sglang_simulator.simulation.types import SimulationMode
+
+    class _Mode:
+        def __init__(self, extend: bool):
+            self._extend = extend
+
+        def is_extend(self):
+            return self._extend
+
+        def is_decode(self):
+            return not self._extend
+
+    def _make_batch(extend: bool):
+        if extend:
+            return SimpleNamespace(
+                forward_mode=_Mode(True),
+                batch_size=1,
+                extend_seq_lens_cpu=[128],
+                extend_prefix_lens_cpu=[0],
+                simulation_prefill_count=1,
+            )
+        return SimpleNamespace(
+            forward_mode=_Mode(False),
+            batch_size=1,
+            seq_lens_cpu=[129],
+            simulation_prefill_count=0,
+        )
+
+    class _ConstPredictor:
+        def __init__(self, dur: float):
+            self.dur = dur
+
+        def predict_step(self, batches):
+            return self.dur
+
+    class _DummyRunner:
+        def load_model(self):
+            pass
+
+        def forward(self, *args, **kwargs):
+            pass
+
+        def sample(self, *args, **kwargs):
+            pass
+
+        def compute_logprobs_only(self, *args, **kwargs):
+            pass
+
+        def init_attention_backends(self):
+            pass
+
+        def init_cuda_graphs(self, *args, **kwargs):
+            pass
+
+    C_ModelRunnerHook.hook(_DummyRunner)
+
+    def _build_runner(mode, dur, pace_eager, coordinator=None, idle_cpu_cap_s=0.0):
+        r = _DummyRunner()
+        r.device = "cpu"
+        r.simulation_predictor = _ConstPredictor(dur)
+        r.simulation_coordinator = coordinator or ForwardTimingCoordinator()
+        r.simulation_ready_at = 0.0
+        r.simulation_mode = mode
+        r.simulation_pace_eager_prefill = pace_eager
+        r.simulation_idle_prefill_cpu_cap_s = idle_cpu_cap_s
+        r.simulation_ignore_cpu_overhead = False
+        r.simulation_pp_rank = 0
+        r.simulation_pp_size = 1
+        r.simulation_num_proposed_drafts = 0
+        r.pp_group = SimpleNamespace(is_last_rank=True)
+        return r
+
+    clock = [1_700_000_000.0]
+    sleeps: list[float] = []
+
+    def _fake_sleep(dt: float):
+        sleeps.append(dt)
+        clock[0] += dt
+
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    monkeypatch.setattr(time, "perf_counter", lambda: clock[0])
+    monkeypatch.setattr(time, "sleep", _fake_sleep)
+
+    # 1. BLOCKING eager prefill paces ready_at - tail inside forward() and leaves
+    #    ready_at untouched; synchronize() only sleeps the remaining tail.
+    r_prefill = _build_runner(SimulationMode.BLOCKING, 0.200, True)
+    t0 = clock[0]
+    out = r_prefill.forward(_make_batch(extend=True))
+    timing = out.logits_output.simulation_timing
+    assert sleeps == [pytest.approx(0.190, abs=1e-6)]
+    assert timing.ready_at == pytest.approx(t0 + 0.200, abs=1e-6)
+    assert timing.blocked_wall == pytest.approx(0.190, abs=1e-6)
+    timing.synchronize()
+    assert sleeps == [pytest.approx(0.190, abs=1e-6), pytest.approx(0.010, abs=1e-6)]
+    assert timing.blocked_wall == pytest.approx(0.200, abs=1e-6)
+
+    # 2. BLOCKING decode and speculative TARGET_VERIFY (is_extend=True,
+    #    prefill_count=0) stay async with no sleep in forward().
+    sleeps.clear()
+    r_decode = _build_runner(SimulationMode.BLOCKING, 0.050, True)
+    out_dec = r_decode.forward(_make_batch(extend=False))
+    verify_batch = SimpleNamespace(
+        forward_mode=_Mode(True),
+        batch_size=1,
+        extend_seq_lens_cpu=[6],
+        extend_prefix_lens_cpu=[128],
+        simulation_prefill_count=0,
+    )
+    out_verify = r_decode.forward(verify_batch)
+    assert sleeps == []
+    assert out_dec.logits_output.simulation_timing.blocked_wall == 0.0
+    assert out_verify.logits_output.simulation_timing.blocked_wall == 0.0
+
+    # 3. OFFLINE prefill and prefill-CUDA-graph modes do not sleep in forward().
+    sleeps.clear()
+    r_offline = _build_runner(SimulationMode.OFFLINE, 0.200, False)
+    r_offline.forward(_make_batch(extend=True))
+    r_graph = _build_runner(SimulationMode.BLOCKING, 0.200, False)
+    r_graph.forward(_make_batch(extend=True))
+    assert sleeps == []
+
+    # 4. AttentionDPTimingCoordinator.share_step keeps an idle DP rank pacing in
+    #    lockstep when another DP rank runs prefill.
+    class _FakeTPGroup:
+        def broadcast_object(self, obj, src=0):
+            return (0.120, True, None)
+
+    dp_coord = object.__new__(AttentionDPTimingCoordinator)
+    dp_coord.is_root = False
+    dp_coord.root_tp_rank = 0
+    dp_coord.tp_group = _FakeTPGroup()
+    dp_coord.gather_batches = lambda batch: ()
+    dp_coord.shared_compute_start = lambda local_start: local_start
+
+    sleeps.clear()
+    r_idle = _build_runner(SimulationMode.BLOCKING, 0.0, True, coordinator=dp_coord)
+    idle_batch = SimpleNamespace(
+        forward_mode=SimpleNamespace(is_extend=lambda: False, is_decode=lambda: False),
+        batch_size=1,
+        simulation_prefill_count=0,
+    )
+    out_idle = r_idle.forward(idle_batch)
+    # tail = min(0.010, 0.05 * 0.120) = 0.006 -> paces 0.114s on the idle rank.
+    assert sleeps == [pytest.approx(0.114, abs=1e-6)]
+    assert out_idle.logits_output.simulation_timing.blocked_wall == pytest.approx(
+        0.114, abs=1e-6
+    )
+    assert isinstance(out_idle.logits_output.next_token_logits, torch.Tensor)
+
+    # 5. IDLE->ACT eager prefill respects idle_prefill_cpu_cap_s without
+    #    shifting ready_at; back-to-back steps (prev_ready_at > now) still pace
+    #    to ready_at - tail.
+    sleeps.clear()
+    r_capped = _build_runner(SimulationMode.BLOCKING, 0.350, True, idle_cpu_cap_s=0.200)
+    t_idle = clock[0]
+    out_idle_act = r_capped.forward(_make_batch(extend=True))
+    t_idle_act = out_idle_act.logits_output.simulation_timing
+    assert sleeps == [pytest.approx(0.200, abs=1e-6)]
+    assert t_idle_act.ready_at == pytest.approx(t_idle + 0.350, abs=1e-6)
+    assert t_idle_act.blocked_wall == pytest.approx(0.200, abs=1e-6)
+
+    # Immediately launch a back-to-back prefill while GPU is still busy
+    # (prev_ready_at = t_idle + 0.350 > now = t_idle + 0.200).
+    sleeps.clear()
+    out_b2b = r_capped.forward(_make_batch(extend=True))
+    t_b2b = out_b2b.logits_output.simulation_timing
+    assert t_b2b.ready_at == pytest.approx(t_idle + 0.700, abs=1e-6)
+    assert sleeps == [pytest.approx(0.490, abs=1e-6)]
+    assert t_b2b.blocked_wall == pytest.approx(0.490, abs=1e-6)

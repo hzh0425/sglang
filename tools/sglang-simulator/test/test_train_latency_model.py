@@ -617,3 +617,59 @@ def test_linear_residual_trend_enforces_nonnegative_slopes():
     step2 = extrap[2] - extrap[1]
     assert step1 > 0.0
     assert step2 == pytest.approx(step1, rel=1e-6)
+
+
+def test_estimate_idle_prefill_cpu_cap_s():
+    from sglang_simulator.tools.train_ml_time_predictor.train import (
+        _estimate_idle_prefill_cpu_cap_s,
+    )
+
+    # Single-DP style IDLE->ACT records: gpu=350ms while host run_batch returns in 200ms.
+    async_records = []
+    t = 1000.0
+    for _ in range(12):
+        async_records.append(
+            {
+                "forward_mode": 2,
+                "start_timestamp": t,
+                "end_timestamp": t + 0.020,
+                "gpu_stream_ms": 20.0,
+            }
+        )
+        t += 0.250
+        async_records.append(
+            {
+                "forward_mode": 1,
+                "start_timestamp": t,
+                "end_timestamp": t + 0.200,
+                "gpu_stream_ms": 350.0,
+            }
+        )
+        t += 0.400
+    assert _estimate_idle_prefill_cpu_cap_s(async_records) == pytest.approx(
+        0.200, abs=1e-6
+    )
+
+    # Synchronized DP/CP style IDLE->ACT records: gpu=200ms, host=195ms -> no cap.
+    synced_records = []
+    t = 2000.0
+    for _ in range(12):
+        synced_records.append(
+            {
+                "forward_mode": 2,
+                "start_timestamp": t,
+                "end_timestamp": t + 0.020,
+                "gpu_stream_ms": 20.0,
+            }
+        )
+        t += 0.250
+        synced_records.append(
+            {
+                "forward_mode": 1,
+                "start_timestamp": t,
+                "end_timestamp": t + 0.195,
+                "gpu_stream_ms": 200.0,
+            }
+        )
+        t += 0.300
+    assert _estimate_idle_prefill_cpu_cap_s(synced_records) is None

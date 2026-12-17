@@ -200,6 +200,18 @@ class C_ModelRunnerHook(BaseHook):
             self.simulation_coordinator = coordinator
             self.simulation_ready_at = 0.0
             self.simulation_mode = SimulationMode(Envs.simulation_mode())
+            self.simulation_pace_eager_prefill = (
+                self.simulation_mode == SimulationMode.BLOCKING
+                and self.server_args.cuda_graph_backend_prefill in (None, "disabled")
+            )
+            idle_cap = (
+                float(self.simulation_predictor.idle_prefill_cpu_cap_s or 0.0)
+                if coordinator.is_root
+                else 0.0
+            )
+            self.simulation_idle_prefill_cpu_cap_s = float(
+                coordinator.share_duration(idle_cap, None)
+            )
             self.simulation_ignore_cpu_overhead = ConfigManager.ignore_cpu_overhead()
             self.simulation_pp_rank = int(getattr(parallel, "pp_rank", 0))
             self.simulation_pp_size = int(getattr(parallel, "pp_size", 1))
@@ -271,7 +283,12 @@ class C_ModelRunnerHook(BaseHook):
                         )
                 except Exception as exc:
                     error = exc
-            stage_duration = coordinator.share_duration(stage_duration, error)
+            any_prefill = (
+                any(b.is_prefill() for b in batches) if coordinator.is_root else False
+            )
+            stage_duration, is_prefill_step = coordinator.share_step(
+                stage_duration, any_prefill, error
+            )
             if pp_size > 1:
                 hop_comm = coordinator.share_duration(hop_comm, None)
             cost = time.perf_counter() - start
@@ -300,9 +317,10 @@ class C_ModelRunnerHook(BaseHook):
                 if load > 0 and self.server_args.hicache_io_backend == "kernel"
                 else load_layers
             )
+            prev_ready_at = self.simulation_ready_at
             self.simulation_ready_at, visible_load = compute_pipelined_step_timing(
                 now=now,
-                prev_ready_at=self.simulation_ready_at,
+                prev_ready_at=prev_ready_at,
                 upstream_ready_at=upstream_ready_at,
                 stage_duration=stage_duration,
                 load_duration=load,
@@ -310,6 +328,31 @@ class C_ModelRunnerHook(BaseHook):
                 load_start=load_start,
                 sync_deadlines_fn=sync_deadlines_fn,
             )
+            prefill_pace_wall = 0.0
+            if (
+                self.simulation_mode == SimulationMode.BLOCKING
+                and self.simulation_pace_eager_prefill
+                and is_prefill_step
+                and stage_duration > 0
+            ):
+                # Eager prefill keeps the Python thread inside run_batch for
+                # most of the step; pace before returning so overlap ingest
+                # matches real GPU arrival capture. When entering from idle,
+                # cap host pacing at the calibrated async enqueue bound.
+                tail = min(0.010, 0.05 * stage_duration)
+                pace_until = self.simulation_ready_at - tail
+                if (
+                    prev_ready_at <= now
+                    and self.simulation_idle_prefill_cpu_cap_s > 0.0
+                ):
+                    pace_until = min(
+                        pace_until, now + self.simulation_idle_prefill_cpu_cap_s
+                    )
+                pace_delay = pace_until - time.time()
+                if pace_delay > 0:
+                    pace_start = time.perf_counter()
+                    time.sleep(pace_delay)
+                    prefill_pace_wall = time.perf_counter() - pace_start
 
             stage_predictor_metrics: tuple[dict, ...] = ()
             if pp_size > 1:
@@ -359,6 +402,7 @@ class C_ModelRunnerHook(BaseHook):
                 stage_durations=stage_durations,
                 comm_duration=comm_duration,
                 stage_predictor_metrics=stage_predictor_metrics,
+                blocked_wall=prefill_pace_wall,
             )
 
             pp_group = getattr(self, "pp_group", None)

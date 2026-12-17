@@ -112,14 +112,7 @@ class RankStep(NamedTuple):
     latency: float
 
 
-def load_rows(
-    roots,
-    forward_modes,
-    max_latency,
-    *,
-    feature_schema: str = "v1",
-    pp_rank: int | None = None,
-):
+def _discover_schedule_files(roots, pp_rank: int | None = None) -> list[Path]:
     files = set()
     for value in roots:
         root = Path(value).expanduser().resolve()
@@ -145,11 +138,91 @@ def load_rows(
                 f"no schedule files matching --pp-rank {pp_rank} under {roots}"
             )
         files = filtered
+    return sorted(files)
+
+
+def _estimate_idle_prefill_cpu_cap_s(raw_records) -> float | None:
+    """Estimate host CPU pacing cap for IDLE->ACT eager prefill steps.
+
+    Single-DP servers can enqueue an eager prefill from idle and return before
+    the GPU finishes, whereas DP/CP collective barriers synchronize host and
+    GPU completion.
+    """
+    if not raw_records:
+        return None
+    streams = [raw_records] if isinstance(raw_records[0], dict) else raw_records
+    pairs: list[tuple[float, float]] = []
+    for stream in streams:
+        prev_end: float | None = None
+        for item in stream:
+            start_ts = item.get("start_timestamp")
+            end_ts = item.get("end_timestamp")
+            if start_ts is None or end_ts is None:
+                prev_end = None
+                continue
+            start_s = float(start_ts)
+            end_s = float(end_ts)
+            if not (
+                math.isfinite(start_s) and math.isfinite(end_s) and end_s >= start_s
+            ):
+                prev_end = None
+                continue
+            if prev_end is not None and start_s >= prev_end:
+                gap_before = start_s - prev_end
+                gpu_ms = item.get("gpu_stream_ms")
+                if (
+                    item.get("forward_mode") == _FORWARD_MODE_EXTEND
+                    and gap_before > 0.15
+                    and gpu_ms is not None
+                ):
+                    gpu_ms_f = float(gpu_ms)
+                    cpu_s = end_s - start_s
+                    if math.isfinite(gpu_ms_f) and gpu_ms_f > 50.0 and cpu_s > 0.0:
+                        pairs.append((gpu_ms_f / 1000.0, cpu_s))
+            prev_end = end_s
+    if len(pairs) < 10:
+        return None
+    if float(np.median([gpu_s - cpu_s for gpu_s, cpu_s in pairs])) <= 0.025:
+        return None
+    long_cpu = [cpu_s for gpu_s, cpu_s in pairs if gpu_s >= 0.220]
+    sample = long_cpu if len(long_cpu) >= 5 else [cpu_s for _, cpu_s in pairs]
+    return float(np.median(sample))
+
+
+def _estimate_idle_prefill_cpu_cap_from_roots(
+    roots, pp_rank: int | None = None
+) -> float | None:
+    streams: list[list[dict]] = []
+    for path in _discover_schedule_files(roots, pp_rank=pp_rank):
+        file_pp_rank = _pp_rank_from_filename(path)
+        records: list[dict] = []
+        with path.open() as source:
+            for line in source:
+                item = json.loads(line)
+                if not isinstance(item, dict):
+                    continue
+                if pp_rank is not None and item.get("pp_rank", file_pp_rank) != pp_rank:
+                    continue
+                records.append(item)
+        if records:
+            streams.append(records)
+    return _estimate_idle_prefill_cpu_cap_s(streams)
+
+
+def load_rows(
+    roots,
+    forward_modes,
+    max_latency,
+    *,
+    feature_schema: str = "v1",
+    pp_rank: int | None = None,
+):
+    files = _discover_schedule_files(roots, pp_rank=pp_rank)
 
     rows, skipped = [], Counter()
     steps = defaultdict(dict)
     seen_pp_ranks: set[int] = set()
-    for path in sorted(files):
+    for path in files:
         file_pp_rank = _pp_rank_from_filename(path)
         if file_pp_rank is not None:
             seen_pp_ranks.add(file_pp_rank)
@@ -363,13 +436,23 @@ def _train_linear_residual_model(rows, loss, seed, feature_names):
     )
 
 
-def train_bundle(rows, loss, seed, fit, *, feature_names=None):
+def train_bundle(
+    rows,
+    loss,
+    seed,
+    fit,
+    *,
+    feature_names=None,
+    idle_prefill_cpu_cap_s: float | None = None,
+):
     names = (
         tuple(feature_names)
         if feature_names is not None
         else _resolve_feature_names(rows)
     )
     bundle = {"features": list(names), "sklearn_version": sklearn.__version__}
+    if idle_prefill_cpu_cap_s is not None:
+        bundle["idle_prefill_cpu_cap_s"] = float(idle_prefill_cpu_cap_s)
     if fit == "phase-log":
         decode_index = names.index("is_decode")
         prefill, decode = [], []
@@ -511,6 +594,11 @@ def main(argv=None):
     if len(train[0][1]) != len(test[0][1]):
         raise ValueError("training and evaluation cases use different feature schemas")
     feature_names = _resolve_feature_names(rows, args.feature_schema)
+    idle_prefill_cpu_cap_s = (
+        _estimate_idle_prefill_cpu_cap_from_roots(args.data_root, pp_rank=args.pp_rank)
+        if _FORWARD_MODE_EXTEND in args.forward_modes
+        else None
+    )
     output.mkdir(parents=True, exist_ok=True)
     summary = {
         "seed": args.seed,
@@ -524,12 +612,19 @@ def main(argv=None):
         "test_skipped": test_skipped,
         "metrics": {},
     }
+    if idle_prefill_cpu_cap_s is not None:
+        summary["idle_prefill_cpu_cap_s"] = idle_prefill_cpu_cap_s
     if args.pp_rank is not None:
         summary["pp_rank"] = args.pp_rank
     features, latency = as_arrays(test)
     for loss in ("l2", "p50") if args.loss == "both" else (args.loss,):
         bundle = train_bundle(
-            train, loss, args.seed, args.fit, feature_names=feature_names
+            train,
+            loss,
+            args.seed,
+            args.fit,
+            feature_names=feature_names,
+            idle_prefill_cpu_cap_s=idle_prefill_cpu_cap_s,
         )
         errors = np.abs(predict_bundle(bundle, features) - latency)
         summary["metrics"][loss] = {
@@ -538,7 +633,12 @@ def main(argv=None):
         }  # codespell:ignore mape
         if not args.test_data_root:
             bundle = train_bundle(
-                rows, loss, args.seed, args.fit, feature_names=feature_names
+                rows,
+                loss,
+                args.seed,
+                args.fit,
+                feature_names=feature_names,
+                idle_prefill_cpu_cap_s=idle_prefill_cpu_cap_s,
             )
         with (output / f"latency_model_hgbmono_{loss}.pkl").open("xb") as destination:
             joblib.dump(bundle, destination)
