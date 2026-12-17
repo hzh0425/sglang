@@ -30,6 +30,7 @@ from contextlib import nullcontext
 from typing import Optional
 
 import joblib
+import numpy as np
 
 try:
     from threadpoolctl import threadpool_limits as _threadpool_limits
@@ -50,6 +51,47 @@ from sglang_simulator.time_predictor.ml_features import (
 from sglang_simulator.utils import get_logger
 
 logger = get_logger("sgl_simulator")
+
+
+class LinearResidualRegressor:
+    """Linear (sqrt(batch), KV work[, idle-DP]) trend plus bounded HGB residual."""
+
+    def __init__(
+        self,
+        bs_index: int,
+        kv_index: int,
+        trend,
+        residual,
+        kv_scale: float = 1e-6,
+        active_ranks_index: Optional[int] = None,
+        dp_size_index: Optional[int] = None,
+    ):
+        self.bs_index = int(bs_index)
+        self.kv_index = int(kv_index)
+        self.kv_scale = float(kv_scale)
+        self.active_ranks_index = (
+            None if active_ranks_index is None else int(active_ranks_index)
+        )
+        self.dp_size_index = None if dp_size_index is None else int(dp_size_index)
+        self.trend = trend
+        self.residual = residual
+
+    def _trend_features(self, x: np.ndarray) -> np.ndarray:
+        bs = np.sqrt(np.maximum(x[:, self.bs_index], 0.0))
+        kv = np.maximum(x[:, self.kv_index], 0.0) * self.kv_scale
+        if self.active_ranks_index is not None and self.dp_size_index is not None:
+            has_empty = (
+                x[:, self.active_ranks_index] < x[:, self.dp_size_index]
+            ).astype(np.float64)
+            return np.column_stack((bs, kv, has_empty))
+        return np.column_stack((bs, kv))
+
+    def predict(self, x) -> np.ndarray:
+        arr = np.asarray(x, dtype=np.float64)
+        pred = self.trend.predict(self._trend_features(arr)) + self.residual.predict(
+            arr
+        )
+        return np.maximum(pred, 1e-6)
 
 
 def _load_ml_bundle(database_path: str):

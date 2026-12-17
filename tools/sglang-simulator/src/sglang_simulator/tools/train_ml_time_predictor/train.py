@@ -13,6 +13,7 @@ from typing import NamedTuple
 import joblib
 import numpy as np
 import sklearn
+from sglang_simulator.time_predictor.ml import LinearResidualRegressor
 from sglang_simulator.time_predictor.ml_features import (
     ML_FEATURE_NAMES,
     ML_FEATURE_NAMES_V2,
@@ -22,6 +23,7 @@ from sglang_simulator.time_predictor.ml_features import (
 )
 from sklearn.compose import TransformedTargetRegressor
 from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.linear_model import Ridge
 
 # Numeric SGLang ForwardMode values in collection files. The offline trainer
 # can run without SGLang installed.
@@ -44,9 +46,10 @@ MONOTONIC_FEATURES = {
     "sum_prefill_past",
 }
 
-# Under attention-DP, filling an idle rank increases aggregate batch/extend counts
-# while removing padding overhead; keep monotonicity on busiest-rank and KV work.
-STEP_MONOTONIC_FEATURES = (MONOTONIC_FEATURES - {"batch_size", "sum_extend"}) | {
+# Under attention-DP, filling an idle rank increases all aggregate cross-rank
+# sums (batch, extend, past, flops) while removing eager/padding fallback
+# overhead; keep monotonicity on busiest-rank work only.
+STEP_MONOTONIC_FEATURES = {
     "max_rank_batch_size",
     "max_rank_tokens",
     "max_rank_attn_flops",
@@ -310,6 +313,56 @@ def train_model(rows, loss, seed, *, log_target=False, feature_names=None):
     return model.fit(*as_arrays(rows))
 
 
+def _train_linear_residual_model(rows, loss, seed, feature_names):
+    names = tuple(feature_names)
+    uses_step_features = names == STEP_FEATURE_NAMES
+    bs_index = names.index(
+        "max_rank_batch_size" if uses_step_features else "batch_size"
+    )
+    kv_index = names.index("max_rank_attn_flops" if uses_step_features else "sum_past")
+    kv_scale = 1e-7 if uses_step_features else 1e-6
+    active_ranks_index = names.index("active_ranks") if uses_step_features else None
+    dp_size_index = names.index("attn_dp_size") if uses_step_features else None
+    features, latency = as_arrays(rows)
+    cols = [
+        np.sqrt(np.maximum(features[:, bs_index], 0.0)),
+        np.maximum(features[:, kv_index], 0.0) * kv_scale,
+    ]
+    if active_ranks_index is not None and dp_size_index is not None:
+        cols.append(
+            (features[:, active_ranks_index] < features[:, dp_size_index]).astype(
+                np.float64
+            )
+        )
+    trend_x = np.column_stack(cols)
+    # Constrain trend slopes to be non-negative so bs=1-dominated calibrations
+    # cannot fit a negative batch-size slope that underpredicts multi-req batches.
+    trend = Ridge(alpha=0.1, positive=True).fit(trend_x, latency)
+    residuals = latency - trend.predict(trend_x)
+    residual = HistGradientBoostingRegressor(
+        loss="quantile" if loss == "p50" else "squared_error",
+        quantile=0.5 if loss == "p50" else None,
+        max_iter=200,
+        max_depth=4,
+        min_samples_leaf=min(10, max(1, len(rows) // 10)),
+        learning_rate=0.04,
+        l2_regularization=0.1,
+        early_stopping=len(rows) >= 20,
+        validation_fraction=0.15,
+        n_iter_no_change=20,
+        random_state=seed,
+    ).fit(features, residuals)
+    return LinearResidualRegressor(
+        bs_index,
+        kv_index,
+        trend,
+        residual,
+        kv_scale=kv_scale,
+        active_ranks_index=active_ranks_index,
+        dp_size_index=dp_size_index,
+    )
+
+
 def train_bundle(rows, loss, seed, fit, *, feature_names=None):
     names = (
         tuple(feature_names)
@@ -331,6 +384,10 @@ def train_bundle(rows, loss, seed, fit, *, feature_names=None):
         )
         bundle["decode_model"] = train_model(
             decode, loss, seed, log_target=True, feature_names=names
+        )
+    elif fit == "linear-residual":
+        bundle["model"] = _train_linear_residual_model(
+            rows, loss, seed, feature_names=names
         )
     else:
         bundle["model"] = train_model(
@@ -384,9 +441,9 @@ def parse_args(argv=None):
     parser.add_argument("--loss", choices=("l2", "p50", "both"), default="both")
     parser.add_argument(
         "--fit",
-        choices=("pooled", "pooled-log", "phase-log"),
+        choices=("pooled", "pooled-log", "phase-log", "linear-residual"),
         default="pooled",
-        help="Fit raw latency, log latency, or separate log-latency models for prefill and pure decode.",
+        help="Fit raw latency, log latency, phase-split log latency, or linear KV trend plus tree residual.",
     )
     parser.add_argument(
         "--feature-schema",

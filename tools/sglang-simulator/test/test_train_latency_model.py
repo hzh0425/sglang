@@ -474,3 +474,146 @@ def test_step_features_learn_dp_imbalance_while_preserving_v1_monotonicity(tmp_p
         None, None, None, str(v1_out / "latency_model_hgbmono_l2.pkl")
     )
     assert v1_pred.predict_infer_time(bs8) >= v1_pred.predict_infer_time(bs4)
+
+
+def test_linear_residual_extrapolates_beyond_train_kv(tmp_path):
+    """linear-residual preserves in-domain fit and extrapolates KV latency OOD."""
+    data_file = tmp_path / "TP0.schedule_batch.jsonl"
+    rows = []
+    # Synthetic decode steps capped at sum_past <= 1.0M tokens (4 ms / M_tok slope).
+    for bs in (2, 4, 8, 12, 16):
+        for kv_per_req in (10_000, 30_000, 50_000, 62_500):
+            sum_past = bs * kv_per_req
+            if sum_past > 1_000_000:
+                continue
+            lat_s = 0.010 + 0.002 * math.sqrt(bs) + 0.004 * (sum_past / 1e6)
+            for rep in range(6):
+                rows.append(
+                    {
+                        "forward_mode": 2,
+                        "request_infos": [
+                            {
+                                "rid": f"r_{bs}_{kv_per_req}_{rep}_{i}",
+                                "extend_input_len": 8,
+                                "prefix_indices_len": kv_per_req,
+                            }
+                            for i in range(bs)
+                        ],
+                        "iter_latency": lat_s,
+                    }
+                )
+    data_file.write_text(
+        "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
+    )
+
+    out_dir = tmp_path / "linres_model"
+    trainer.main(
+        [
+            "--data-root",
+            str(data_file),
+            "--forward-modes",
+            "2",
+            "--fit",
+            "linear-residual",
+            "--loss",
+            "p50",
+            "--out-dir",
+            str(out_dir),
+        ]
+    )
+    summary = json.loads((out_dir / "summary.json").read_text())
+    assert summary["fit"] == "linear-residual"
+    assert summary["metrics"]["p50"]["MAPE_pct"] < 5.0
+
+    pred = MLTimePredictor(
+        None, None, None, str(out_dir / "latency_model_hgbmono_p50.pkl")
+    )
+
+    def _batch(bs: int, total_kv: int) -> ScheduleBatch:
+        per_req = total_kv // bs
+        return ScheduleBatch(
+            [ScheduleRequest(8, per_req) for _ in range(bs)], prefill=False
+        )
+
+    # In-domain accuracy at 1.0M KV.
+    t_1m = pred.predict_infer_time(_batch(16, 1_000_000))
+    expected_1m = 0.010 + 0.002 * math.sqrt(16) + 0.004 * 1.0
+    assert abs(t_1m - expected_1m) / expected_1m < 0.05
+
+    # OOD extrapolation at 2.0M and 3.0M KV (2x-3x training max): must grow linearly.
+    t_2m = pred.predict_infer_time(_batch(16, 2_000_000))
+    t_3m = pred.predict_infer_time(_batch(16, 3_000_000))
+    assert t_2m > t_1m + 0.003
+    assert t_3m > t_2m + 0.003
+    expected_3m = 0.010 + 0.002 * math.sqrt(16) + 0.004 * 3.0
+    assert abs(t_3m - expected_3m) / expected_3m < 0.05
+
+
+def test_linear_residual_trend_enforces_nonnegative_slopes():
+    import numpy as np
+    from sglang_simulator.time_predictor.ml_features import (
+        ML_FEATURE_NAMES,
+        extract_ml_features_for_schema,
+    )
+    from sglang_simulator.tools.train_ml_time_predictor.train import train_bundle
+
+    case = Path("synthetic_prefill")
+    rows = []
+    # >95% bs=1 large-extend rows (194/200) plus a few bs=4 smaller-extend rows
+    # (6/200) reproduces the confounding where an unconstrained linear trend
+    # learns a negative batch_size slope.
+    for i in range(194):
+        past = int(i * 500)
+        feat = extract_ml_features_for_schema(
+            [8192], [past], ML_FEATURE_NAMES, prefill=True, prefill_count=1
+        )
+        rows.append((case, feat, 0.30 + 1.5e-6 * past))
+    for i in range(6):
+        feat = extract_ml_features_for_schema(
+            [512] * 4, [0] * 4, ML_FEATURE_NAMES, prefill=True, prefill_count=4
+        )
+        rows.append((case, feat, 0.20 + 0.001 * i))
+
+    bundle = train_bundle(rows, "l2", 42, "linear-residual")
+    model = bundle["model"]
+
+    assert np.all(model.trend.coef_ >= 0.0)
+
+    # Multi-request batch with the same total extend/past must not collapse
+    # below bs=1.
+    f_bs1 = np.asarray(
+        [
+            extract_ml_features_for_schema(
+                [8192], [100_000], ML_FEATURE_NAMES, prefill=True, prefill_count=1
+            )
+        ]
+    )
+    f_bs4 = np.asarray(
+        [
+            extract_ml_features_for_schema(
+                [2048] * 4,
+                [25_000] * 4,
+                ML_FEATURE_NAMES,
+                prefill=True,
+                prefill_count=4,
+            )
+        ]
+    )
+    assert model.predict(f_bs4)[0] >= model.predict(f_bs1)[0]
+
+    # Past extrapolation above the 96.5K training ceiling remains strictly
+    # positive and linear.
+    extrap = []
+    for past in (150_000, 250_000, 350_000):
+        f = np.asarray(
+            [
+                extract_ml_features_for_schema(
+                    [8192], [past], ML_FEATURE_NAMES, prefill=True, prefill_count=1
+                )
+            ]
+        )
+        extrap.append(float(model.predict(f)[0]))
+    step1 = extrap[1] - extrap[0]
+    step2 = extrap[2] - extrap[1]
+    assert step1 > 0.0
+    assert step2 == pytest.approx(step1, rel=1e-6)
