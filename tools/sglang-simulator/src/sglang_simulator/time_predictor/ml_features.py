@@ -174,6 +174,8 @@ STEP_FEATURE_NAMES = (
     "max_rank_tokens",
     "max_rank_attn_flops",
     "max_rank_batch_size",
+    "dp_bs_imbalance",
+    "is_dp_unbalanced",
 )
 
 
@@ -191,10 +193,14 @@ def extract_step_features(
         tokens.append(sum(exts))
         flops.append(sum(e * (p + e / 2) for e, p in zip(exts, pasts, strict=True)))
         sizes.append(len(exts))
+    max_rank_batch_size = max(sizes)
+    dp_bs_imbalance = len(sizes) * max_rank_batch_size - len(extend)
     return extract_ml_features(extend, past, is_decode=is_decode) + [
         len(sizes),
         sum(size > 0 for size in sizes),
         max(tokens),
         max(flops),
-        max(sizes),
+        max_rank_batch_size,
+        dp_bs_imbalance,
+        float(dp_bs_imbalance > 0),
     ]

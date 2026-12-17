@@ -44,6 +44,14 @@ MONOTONIC_FEATURES = {
     "sum_prefill_past",
 }
 
+# Under attention-DP, filling an idle rank increases aggregate batch/extend counts
+# while removing padding overhead; keep monotonicity on busiest-rank and KV work.
+STEP_MONOTONIC_FEATURES = (MONOTONIC_FEATURES - {"batch_size", "sum_extend"}) | {
+    "max_rank_batch_size",
+    "max_rank_tokens",
+    "max_rank_attn_flops",
+}
+
 _PP_RANK_FILENAME_RE = re.compile(r"-PP(\d+)(?:[-.]|$)")
 # SGLang ForwardMode IntEnum values: EXTEND=1, DECODE=2, MIXED=3.
 _FORWARD_MODE_EXTEND = 1
@@ -278,6 +286,9 @@ def train_model(rows, loss, seed, *, log_target=False, feature_names=None):
         else _resolve_feature_names(rows)
     )
     uses_step_features = names == STEP_FEATURE_NAMES
+    monotonic_features = (
+        STEP_MONOTONIC_FEATURES if uses_step_features else MONOTONIC_FEATURES
+    )
     model = HistGradientBoostingRegressor(
         min_samples_leaf=3 if uses_step_features else 20,
         loss="quantile" if loss == "p50" else "squared_error",
@@ -286,7 +297,7 @@ def train_model(rows, loss, seed, *, log_target=False, feature_names=None):
         learning_rate=0.04,
         max_leaf_nodes=63,
         l2_regularization=0.1,
-        monotonic_cst=[int(name in MONOTONIC_FEATURES) for name in names],
+        monotonic_cst=[int(name in monotonic_features) for name in names],
         early_stopping=len(rows) > 1,
         validation_fraction=0.15,
         n_iter_no_change=20,

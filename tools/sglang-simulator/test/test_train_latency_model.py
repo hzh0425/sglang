@@ -10,7 +10,10 @@ from sglang_simulator.simulation.types import SchedulerConfig
 from sglang_simulator.spec import AcceleratorInfo, ModelInfo
 from sglang_simulator.time_predictor.base import ScheduleBatch, ScheduleRequest
 from sglang_simulator.time_predictor.ml import MLTimePredictor
-from sglang_simulator.time_predictor.ml_features import ML_FEATURE_NAMES_V2
+from sglang_simulator.time_predictor.ml_features import (
+    ML_FEATURE_NAMES_V2,
+    STEP_FEATURE_NAMES,
+)
 from sglang_simulator.tools.collect_baseline.hooks import _batch_prefill_count
 from sglang_simulator.tools.train_ml_time_predictor import train as trainer
 
@@ -360,3 +363,114 @@ def test_v1_and_v2_align_single_token_extend_phase_between_train_and_inference(
         _PhaseConstReg.last_rows = []
         assert ml_pred.predict_infer_time(batch) == pytest.approx(0.080)
         assert _PhaseConstReg.last_rows == [train_feats]
+
+
+def test_step_features_learn_dp_imbalance_while_preserving_v1_monotonicity(tmp_path):
+    import joblib
+
+    # Grouped attn_dp_size=2 traces where unbalanced (0, 4) incurs padding overhead
+    # over balanced (4, 4) at equal KV length, while larger balanced (8, 8) is slower.
+    dp_dir = tmp_path / "dp2_steps"
+    dp_dir.mkdir()
+    rank_rows = {0: [], 1: []}
+    step_id = 0
+    for bs0, bs1, lat_s in (
+        (0, 4, 0.028),
+        (4, 4, 0.025),
+        (0, 8, 0.033),
+        (8, 8, 0.030),
+    ):
+        for rep in range(12):
+            past = 65536 + rep * 64
+            for dp_rank, bs in ((0, bs0), (1, bs1)):
+                rank_rows[dp_rank].append(
+                    {
+                        "step_id": step_id,
+                        "attn_dp_size": 2,
+                        "attn_dp_rank": dp_rank,
+                        "forward_mode": 2,
+                        "request_infos": [
+                            {
+                                "rid": f"s{step_id}_r{dp_rank}_{i}",
+                                "extend_input_len": 4,
+                                "prefix_indices_len": past,
+                            }
+                            for i in range(bs)
+                        ],
+                        "iter_latency": lat_s,
+                    }
+                )
+            step_id += 1
+    for dp_rank, items in rank_rows.items():
+        (dp_dir / f"TP{dp_rank * 4}-ADP{dp_rank}.schedule_batch.jsonl").write_text(
+            "\n".join(json.dumps(r) for r in items) + "\n", encoding="utf-8"
+        )
+
+    dp_out = tmp_path / "dp2_model"
+    trainer.main(
+        [
+            "--data-root",
+            str(dp_dir),
+            "--forward-modes",
+            "2",
+            "--loss",
+            "l2",
+            "--out-dir",
+            str(dp_out),
+        ]
+    )
+    model_path = dp_out / "latency_model_hgbmono_l2.pkl"
+    bundle = joblib.load(model_path)
+    assert bundle["features"] == list(STEP_FEATURE_NAMES)
+    assert "dp_bs_imbalance" in bundle["features"]
+    assert "is_dp_unbalanced" in bundle["features"]
+
+    pred = MLTimePredictor(None, None, None, str(model_path))
+    empty = ScheduleBatch([], prefill=False)
+    bs4 = ScheduleBatch([ScheduleRequest(4, 65536) for _ in range(4)], prefill=False)
+    bs8 = ScheduleBatch([ScheduleRequest(4, 65536) for _ in range(8)], prefill=False)
+    unbal_0_4 = pred.predict_step((empty, bs4))
+    bal_4_4 = pred.predict_step((bs4, bs4))
+    bal_8_8 = pred.predict_step((bs8, bs8))
+    assert unbal_0_4 > bal_4_4 + 0.001
+    assert bal_8_8 > bal_4_4
+
+    # Single-rank v1 training keeps strict +1 monotonicity on batch_size/sum_extend.
+    v1_file = tmp_path / "TP0.schedule_batch.jsonl"
+    v1_rows = []
+    for bs, lat_s in ((4, 0.030), (8, 0.020)):
+        for rep in range(30):
+            v1_rows.append(
+                {
+                    "forward_mode": 2,
+                    "request_infos": [
+                        {
+                            "rid": f"v1_{bs}_{rep}_{i}",
+                            "extend_input_len": 4,
+                            "prefix_indices_len": 65536,
+                        }
+                        for i in range(bs)
+                    ],
+                    "iter_latency": lat_s,
+                }
+            )
+    v1_file.write_text(
+        "\n".join(json.dumps(r) for r in v1_rows) + "\n", encoding="utf-8"
+    )
+    v1_out = tmp_path / "v1_model"
+    trainer.main(
+        [
+            "--data-root",
+            str(v1_file),
+            "--forward-modes",
+            "2",
+            "--loss",
+            "l2",
+            "--out-dir",
+            str(v1_out),
+        ]
+    )
+    v1_pred = MLTimePredictor(
+        None, None, None, str(v1_out / "latency_model_hgbmono_l2.pkl")
+    )
+    assert v1_pred.predict_infer_time(bs8) >= v1_pred.predict_infer_time(bs4)
