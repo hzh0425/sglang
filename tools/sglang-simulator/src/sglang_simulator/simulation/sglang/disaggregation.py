@@ -355,6 +355,9 @@ class _DecodeBootstrapServer(_FakeBootstrapServer):
                 source.close(linger=0)
 
 
+_INITIAL_BOOTSTRAP_POLL_MS = 5
+
+
 class _RoomConnection:
     """One scheduler-owned DEALER per Prefill, optionally through its Decode relay."""
 
@@ -373,12 +376,23 @@ class _RoomConnection:
             result.set_result(False)
         return result
 
-    def poll(self):
-        while self.socket.poll(0):
-            room, status = self.socket.recv_multipart()
-            result = self.pending.pop(room, None)
-            if result is not None:
-                result.set_result(status == b"ok")
+    def poll(self, wait_ms=0, target=None):
+        deadline = time.monotonic() + wait_ms / 1000.0 if wait_ms > 0 else 0.0
+        while True:
+            timeout = 0
+            if wait_ms > 0 and (target is None or not target.done()):
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    timeout = max(1, int(math.ceil(remaining * 1000.0)))
+            if not self.socket.poll(timeout):
+                break
+            while self.socket.poll(0):
+                room, status = self.socket.recv_multipart()
+                result = self.pending.pop(room, None)
+                if result is not None:
+                    result.set_result(status == b"ok")
+            if target is None or target.done() or wait_ms <= 0:
+                break
 
     def abort(self, room):
         self.pending.pop(room, None)
@@ -423,20 +437,34 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
                     )
                 self.connection = mgr.connections[address]
 
+        def _start_handoff(self):
+            if self.connection is None or self.reply is not None:
+                return
+            op = b"finish" if self.matched else self.role
+            self.reply = self.connection.arrive(op, self.room)
+            timeout = (
+                envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT
+                if self.matched
+                else envs.SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT
+            )
+            self.timeout_at = time.monotonic() + timeout.get()
+
         def handoff(self):
             if self.connection is None:
                 self.matched = True
                 return KVPoll.Success
+            # Bound the first unmatched poll so loopback bootstrap completes
+            # before the scheduler enters a long BLOCKING forward sleep.
+            first_bootstrap = self.reply is None and not self.matched
             if self.reply is None:
-                op = b"finish" if self.matched else self.role
-                self.reply = self.connection.arrive(op, self.room)
-                timeout = (
-                    envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT
-                    if self.matched
-                    else envs.SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT
+                self._start_handoff()
+            if first_bootstrap:
+                self.connection.poll(
+                    wait_ms=_INITIAL_BOOTSTRAP_POLL_MS,
+                    target=self.reply,
                 )
-                self.timeout_at = time.monotonic() + timeout.get()
-            self.connection.poll()
+            else:
+                self.connection.poll()
             if self.reply.done() and self.reply.result():
                 self.matched = True
                 self.reply = None
@@ -474,6 +502,8 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
                 mgr, NetworkAddress(host, int(port)).to_tcp(), bootstrap_room, b"P"
             )
             self.wave_index = 0
+            self.num_kv_indices = None
+            self.sent_kv_indices = 0
             self.estimator = mgr.estimator
             parallel = get_parallel()
             self.page_bytes = _full_model_page_bytes(
@@ -481,6 +511,11 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
                 pp_rank=parallel.pp_rank,
                 pp_size=parallel.pp_size,
             )
+
+        def init(self, num_kv_indices, aux_index=None):
+            super().init(num_kv_indices, aux_index)
+            self.num_kv_indices = num_kv_indices
+            self.sent_kv_indices = 0
 
         def clear(self):
             super().clear()
@@ -494,6 +529,7 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
 
         def send(self, kv_indices, *args, **kwargs):
             super().send(kv_indices, *args, **kwargs)
+            self.sent_kv_indices += len(kv_indices)
             if self.estimator is not None and self.connection is not None:
                 nbytes = len(kv_indices) * self.page_bytes
                 work = nbytes / self.estimator.bandwidth + self.estimator.est_excursion(
@@ -503,7 +539,21 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
                     b"wave", self.room, _WAVE_TIMES.pack(self.estimator.alpha, work)
                 ):
                     self.abort()
+                    return
                 self.wave_index += 1
+            is_last = (
+                self.num_kv_indices is None
+                or self.sent_kv_indices >= self.num_kv_indices
+            )
+            # Emit finish on the final chunk so Decode can complete without
+            # waiting for the next Prefill poll after a BLOCKING forward sleep.
+            if (
+                is_last
+                and self.matched
+                and self.conclude_state is None
+                and self.connection is not None
+            ):
+                self._start_handoff()
 
         def poll(self):
             if self.conclude_state is not None:
@@ -517,6 +567,13 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
             return self.finish() if self.has_sent else super().poll()
 
     class Receiver(Handoff, fake_receiver):
+        def send_metadata(self, *args, **kwargs):
+            super().send_metadata(*args, **kwargs)
+            # Send decode bootstrap immediately on prealloc instead of waiting
+            # for the next transfer-queue poll after a BLOCKING decode sleep.
+            if self.conclude_state is None and not self.matched:
+                self._start_handoff()
+
         def poll(self):
             if self.conclude_state is not None or not self.has_sent_metadata:
                 return super().poll()
